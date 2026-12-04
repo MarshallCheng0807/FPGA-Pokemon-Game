@@ -1,0 +1,919 @@
+`default_nettype none
+
+module PokeProject (
+	CLOCK_50, KEY, PS2_CLK, PS2_DAT, HEX0, HEX1, HEX2, HEX3, HEX4, HEX5, LEDR, SW, VGA_R, VGA_G, VGA_B,
+                VGA_HS, VGA_VS, VGA_BLANK_N, VGA_SYNC_N, VGA_CLK
+);
+	input  wire CLOCK_50;
+    input  wire [3:0] KEY;
+    inout  wire  PS2_CLK, PS2_DAT;
+	 input wire [9:0] SW;
+    output wire [6:0] HEX0, HEX1, HEX2, HEX3, HEX4, HEX5;
+    output wire [9:0] LEDR;
+    output wire [7:0] VGA_R;
+    output wire [7:0] VGA_G;
+    output wire [7:0] VGA_B;
+    output wire VGA_HS;
+    output wire VGA_VS;
+    output wire VGA_BLANK_N;
+    output wire VGA_SYNC_N;
+    output wire VGA_CLK;
+    wire reset = ~KEY[0];
+    reg [2:0] ps2_clock;
+    reg [1:0] ps2_data;
+    wire rx_clk = ps2_clock[1];
+    wire rx_dat = ps2_data[1];
+    wire falling_edge = ps2_clock[2] && !rx_clk;
+    wire [7:0] receiver_data;
+    reg [7:0] parser_data;
+    reg [3:0] bit_count;
+    reg parity, byte_valid;
+    wire [5:0] key_output;
+    reg [5:0] previous_key;
+    wire [5:0] key_press = key_output & ~previous_key;
+
+    PS2_Keyboard PS2 (
+        .clk(CLOCK_50), .KEY(KEY[0]), .PS2_CLK(rx_clk), .PS2_DAT(rx_dat),
+        .parser_data(receiver_data)
+    );
+    keyparser KP0 (
+        .clk(CLOCK_50), .reset(reset), .data(parser_data), .key(key_output)
+    );
+	 VGA_board v_board(CLOCK_50, SW, KEY, LEDR, VGA_R, VGA_G, VGA_B,
+                VGA_HS, VGA_VS, VGA_BLANK_N, VGA_SYNC_N, VGA_CLK);
+
+    // The receiver exposes its shifting data continuously. Sample
+    // its result one system clock after a complete, valid 11-bit frame.
+    always @(posedge CLOCK_50) begin
+        if (reset) begin
+            ps2_clock    <= 3'b111;
+            ps2_data     <= 2'b11;
+            bit_count    <= 4'd0;
+            parity       <= 1'b0;
+            byte_valid   <= 1'b0;
+            parser_data  <= 8'd0;
+            previous_key <= 6'd0;
+        end else begin
+            ps2_clock    <= {ps2_clock[1:0], PS2_CLK};
+            ps2_data     <= {ps2_data[0], PS2_DAT};
+            previous_key <= key_output;
+            byte_valid   <= 1'b0;
+            if (falling_edge) begin
+                case (bit_count)
+                    0: if (!rx_dat) begin
+                        bit_count <= 4'd1;
+                        parity <= 1'b0;
+                    end
+                    10: begin
+                        byte_valid <= rx_dat && parity;
+                        bit_count <= 4'd0;
+                    end
+                    default: begin
+                        parity <= parity ^ rx_dat;
+                        bit_count <= bit_count + 1'b1;
+                    end
+                endcase
+            end
+            // Keep the key held during F0. The receiver returns zero when
+            // the scan code following that release prefix is complete.
+            if (byte_valid && receiver_data != 8'hF0)
+                parser_data <= receiver_data;
+        end
+    end
+
+    hex7seg H0 (
+        .key(key_output), .display0(HEX0), .display1(HEX1), .display2(HEX2),
+        .display3(HEX3), .display4(HEX4), .display5(HEX5)
+    );
+
+    localparam Attack = 2'd0, Switch = 2'd1, Settings = 2'd2;
+    reg [1:0] menu_choice;
+    wire [4:0] state;
+    wire idle, start_battle;
+    assign LEDR = {5'b00000, state};
+    wire confirm = key_press[4];
+    wire back    = key_press[5];
+
+    always @(posedge CLOCK_50) begin
+        if (reset || start_battle)
+            menu_choice <= Attack;
+        else if (idle) begin
+            if (key_press[0] || key_press[1])       // W or A
+                menu_choice <= (menu_choice == Attack) ? Settings : menu_choice - 2'd1;
+            else if (key_press[2] || key_press[3])  // S or D
+                menu_choice <= (menu_choice == Settings) ? Attack : menu_choice + 2'd1;
+        end
+    end
+
+    wire attack_screen, switch_screen, send_pokemon, player_move, bot_move;
+    wire start_calc, apply_changes, replace_bot, player_first, valid_switch;
+    wire voluntary_switch, calc_done, fainted, pokemon_left, player_moved, turn_done;
+    wire player_attacking;
+
+    battleLogic Battle (
+        .clk(CLOCK_50), .reset(reset), .idle(idle), .start_battle(start_battle),
+        .previous_choice(key_press[0] || key_press[1]),
+        .next_choice(key_press[2] || key_press[3]),
+        .attack_screen(attack_screen), .switch_screen(switch_screen),
+        .send_pokemon(send_pokemon), .player_move(player_move), .bot_move(bot_move),
+        .start_calc(start_calc), .apply_changes(apply_changes), .replace_bot(replace_bot),
+        .player_first(player_first), .valid_switch(valid_switch),
+        .voluntary_switch(voluntary_switch), .player_attacking(player_attacking),
+        .calc_done(calc_done), .fainted(fainted), .pokemon_left(pokemon_left),
+        .player_moved(player_moved), .turn_done(turn_done)
+    );
+
+    gameFSM GFSM (
+        .clk(CLOCK_50), .reset(reset), .confirm(confirm), .back(back),
+        .choose_attack(confirm && menu_choice == Attack),
+        .choose_switch(confirm && menu_choice == Switch),
+        .choose_settings(confirm && menu_choice == Settings),
+        .confirm_move(confirm), .confirm_switch(confirm && valid_switch), .confirm_settings(confirm),
+        .calc_done(calc_done), .fainted(fainted), .pokemon_left(pokemon_left),
+        .player_moved(player_moved), .turn_done(turn_done), .player_first(player_first),
+        .voluntary_switch(voluntary_switch), .player_attacking(player_attacking),
+        .state(state), .idle(idle), .start_battle(start_battle),
+        .attack_screen(attack_screen), .switch_screen(switch_screen),
+        .send_pokemon(send_pokemon), .player_move(player_move), .bot_move(bot_move),
+        .start_calc(start_calc), .apply_changes(apply_changes), .replace_bot(replace_bot)
+    );
+endmodule
+
+module gameFSM (
+    input  wire clk, reset, confirm, back,
+    input  wire choose_attack, choose_switch, choose_settings,
+    input  wire confirm_move, confirm_switch, confirm_settings,
+    input  wire calc_done, fainted, pokemon_left, player_moved, turn_done,
+    input  wire player_first, voluntary_switch, player_attacking,
+    output reg  [4:0] state,
+    output wire idle, start_battle, attack_screen, switch_screen, send_pokemon,
+    output wire player_move, bot_move, start_calc, apply_changes, replace_bot
+);
+    localparam Title           = 5'd0,
+               Start_Battle    = 5'd1,
+               Send_Pokemon    = 5'd2,
+               Idle            = 5'd3,
+               Attack_Screen   = 5'd4,
+               Switch_Screen   = 5'd5,
+               Settings_Screen = 5'd6,
+               Player_Move     = 5'd7,
+               Bot_Move        = 5'd8,
+               Print_Move      = 5'd9,
+               Calculate_Move  = 5'd10,
+               Apply_Changes   = 5'd11,
+               Check_HP        = 5'd12,
+               Continue_Turn   = 5'd13,
+               Game_Over       = 5'd14,
+               Replace_Bot     = 5'd15;
+
+    assign idle         = (state == Idle);
+    assign start_battle = (state == Start_Battle);
+
+    assign attack_screen = (state == Attack_Screen);
+    assign switch_screen = (state == Switch_Screen);
+    assign send_pokemon  = (state == Send_Pokemon);
+    assign player_move   = (state == Player_Move);
+    assign bot_move      = (state == Bot_Move);
+    assign start_calc    = (state == Print_Move);
+    assign apply_changes = (state == Apply_Changes);
+    assign replace_bot   = (state == Replace_Bot);
+
+    reg [4:0] next_state;
+    always @(posedge clk) begin
+        if (reset)
+            state <= Title;
+        else
+            state <= next_state;
+    end
+
+    always @* begin
+        next_state = state;
+        case (state)
+
+            Title: begin
+                if (confirm) 
+                    next_state = Start_Battle;
+            end
+
+            Start_Battle: begin
+                next_state = Switch_Screen;
+            end
+
+            Send_Pokemon: begin
+                next_state = voluntary_switch ? Bot_Move : Idle;
+            end
+
+            Idle: begin
+                if (choose_attack)
+                    next_state = Attack_Screen;
+                else if (choose_switch)
+                    next_state = Switch_Screen;
+                else if (choose_settings)
+                    next_state = Settings_Screen;
+            end
+
+            Attack_Screen: begin
+                if (back)
+                    next_state = Idle;
+                else if (confirm_move)
+                    next_state = player_first ? Player_Move : Bot_Move;
+            end
+
+            Switch_Screen: begin
+                if (back && voluntary_switch)
+                    next_state = Idle;
+                else if (confirm_switch)
+                    next_state = Send_Pokemon;
+            end
+
+            Settings_Screen: begin 
+                if (back || confirm_settings)
+                    next_state = Idle;
+            end
+
+            Player_Move: begin
+                next_state = Print_Move;
+            end
+
+            Bot_Move: begin
+                next_state = Print_Move;
+            end
+
+            Print_Move: begin
+                next_state = Calculate_Move;
+            end
+
+            Calculate_Move: begin
+                if (calc_done) next_state = Apply_Changes;
+            end
+
+            Apply_Changes: begin
+                next_state = Check_HP;
+            end
+
+            Check_HP: begin
+                if (fainted && !pokemon_left)
+                    next_state = Game_Over;
+                else if (fainted)
+                    next_state = player_attacking ? Replace_Bot : Switch_Screen;
+                else if (!turn_done)
+                    next_state = Continue_Turn;
+                else
+                    next_state = Idle;
+            end
+
+            Replace_Bot: begin
+                next_state = Idle;
+            end
+
+            Continue_Turn: begin
+                next_state = player_moved ? Bot_Move : Player_Move;
+            end
+
+            Game_Over: begin
+                if (confirm)
+					next_state = Title;
+            end
+
+            default: begin
+                next_state = Title;
+            end
+        endcase
+    end
+endmodule
+
+module battleLogic (
+    input  wire clk, reset, idle, start_battle, previous_choice, next_choice,
+    input  wire attack_screen, switch_screen, send_pokemon, player_move, bot_move,
+    input  wire start_calc, apply_changes, replace_bot,
+    output wire player_first, valid_switch, voluntary_switch,
+    output reg  player_attacking, player_moved,
+    output wire calc_done, fainted, pokemon_left, turn_done
+);
+    localparam [2:0] Charmander = 0, Bulbasaur = 1, Squirtle = 2, Geodude = 3, Pidgey = 4;
+    localparam [3:0] None = 0, Normal = 1, Fire = 2, Water = 3, Grass = 4,
+                     Poison = 5, Rock = 6, Ground = 7, Flying = 8, Dark = 9;
+    localparam [4:0] Ember = 0, Scratch = 1, Slash = 2, Flamethrower = 3,
+                     Tackle = 4, Vine_Whip = 5, Razor_Leaf = 6, Seed_Bomb = 7,
+                     Water_Gun = 8, Water_Pulse = 9, Mud_Shot = 10,
+                     Rock_Throw = 11, Bulldoze = 12, Rock_Slide = 13,
+                     Gust = 14, Wing_Attack = 15, Aerial_Ace = 16,
+                     Growl = 17, Swords_Dance = 18, Tail_Whip = 19,
+                     Confide = 20, Fake_Tears = 21, Scary_Face = 22;
+    localparam [2:0] Attack_Stat = 0, Defense_Stat = 1, Sp_Attack_Stat = 2,
+                     Sp_Defense_Stat = 3, Speed_Stat = 4;
+
+    function [2:0] team_member;
+        input player_side;
+        input [1:0] slot;
+        begin
+            case (slot)
+                0:       team_member = player_side ? Charmander : Bulbasaur;
+                1:       team_member = player_side ? Squirtle : Geodude;
+                default: team_member = Pidgey;
+            endcase
+        end
+    endfunction
+
+    function [8:0] max_hp;
+        input [2:0] species;
+        begin
+            case (species)
+                Charmander: max_hp = 9'd99;
+                Bulbasaur:  max_hp = 9'd105;
+                Squirtle:   max_hp = 9'd104;
+                default:    max_hp = 9'd100;  // Geodude and Pidgey
+            endcase
+        end
+    endfunction
+
+    // Fixed level-50 stats: Attack, Defense, Sp. Attack, Sp. Defense, Speed, types.
+    function [52:0] stats;
+        input [2:0] species;
+        begin
+            case (species)
+                Charmander: stats = {9'd57, 9'd48,  9'd65, 9'd55, 9'd70, Fire,   None};
+                Bulbasaur:  stats = {9'd54, 9'd54,  9'd70, 9'd70, 9'd50, Grass,  Poison};
+                Squirtle:   stats = {9'd53, 9'd70,  9'd55, 9'd69, 9'd48, Water,  None};
+                Geodude:    stats = {9'd85, 9'd105, 9'd35, 9'd35, 9'd25, Rock,   Ground};
+                default:    stats = {9'd50, 9'd45,  9'd40, 9'd40, 9'd61, Normal, Flying}; // Pidgey
+            endcase
+        end
+    endfunction
+
+    function [4:0] move_at;
+        input [2:0] species;
+        input [1:0] slot;
+        reg [4:0] move0, move1, move2, move3;
+        begin
+            case (species)
+                Charmander: {move0, move1, move2, move3} = {Ember, Scratch, Growl, Swords_Dance};
+                Bulbasaur:  {move0, move1, move2, move3} = {Tackle, Vine_Whip, Razor_Leaf, Seed_Bomb};
+                Squirtle:   {move0, move1, move2, move3} = {Water_Gun, Scary_Face, Mud_Shot, Tail_Whip};
+                Geodude:    {move0, move1, move2, move3} = {Rock_Throw, Tackle, Bulldoze, Rock_Slide};
+                default:    {move0, move1, move2, move3} = {Gust, Confide, Wing_Attack, Fake_Tears};
+            endcase
+            case (slot)
+                0:       move_at = move0;
+                1:       move_at = move1;
+                2:       move_at = move2;
+                default: move_at = move3;
+            endcase
+        end
+    endfunction
+
+    // Each row is {type, is_special, power}. Status moves have zero power.
+    function [12:0] move_data;
+        input [4:0] move_id;
+        begin
+            case (move_id)
+                Ember:        move_data = {Fire,   1'b1, 8'd40};
+                Scratch:      move_data = {Normal, 1'b0, 8'd40};
+                Slash:        move_data = {Normal, 1'b0, 8'd70};
+                Flamethrower: move_data = {Fire,   1'b1, 8'd90};
+                Tackle:       move_data = {Normal, 1'b0, 8'd40};
+                Vine_Whip:    move_data = {Grass,  1'b0, 8'd45};
+                Razor_Leaf:   move_data = {Grass,  1'b0, 8'd55};
+                Seed_Bomb:    move_data = {Grass,  1'b0, 8'd80};
+                Water_Gun:    move_data = {Water,  1'b1, 8'd40};
+                Water_Pulse:  move_data = {Water,  1'b1, 8'd60};
+                Mud_Shot:     move_data = {Ground, 1'b1, 8'd55};
+                Rock_Throw:   move_data = {Rock,   1'b0, 8'd50};
+                Bulldoze:     move_data = {Ground, 1'b0, 8'd60};
+                Rock_Slide:   move_data = {Rock,   1'b0, 8'd75};
+                Gust:         move_data = {Flying, 1'b1, 8'd40};
+                Wing_Attack:  move_data = {Flying, 1'b0, 8'd60};
+                Aerial_Ace:   move_data = {Flying, 1'b0, 8'd60};
+                Growl, Swords_Dance, Tail_Whip,
+                Confide, Scary_Face: move_data = {Normal, 1'b0, 8'd0};
+                Fake_Tears:   move_data = {Dark,   1'b0, 8'd0};
+                default:      move_data = {None,   1'b0, 8'd0};
+            endcase
+        end
+    endfunction
+
+    // Twice the type multiplier: 0 = immune, 1 = half, 2 = normal, 4 = double.
+    function [2:0] type_factor;
+        input [3:0] move_type, target_type;
+        begin
+            case ({move_type, target_type})
+                {Ground, Flying}: type_factor = 3'd0;
+                {Fire, Grass}, {Water, Fire}, {Water, Rock}, {Water, Ground},
+                {Grass, Water}, {Grass, Rock}, {Grass, Ground}, {Poison, Grass},
+                {Ground, Fire}, {Ground, Poison}, {Ground, Rock}, {Flying, Grass},
+                {Rock, Fire}, {Rock, Flying}: type_factor = 3'd4;
+                {Normal, Rock}, {Fire, Fire}, {Fire, Water}, {Fire, Rock},
+                {Water, Water}, {Water, Grass}, {Grass, Fire}, {Grass, Grass},
+                {Grass, Poison}, {Grass, Flying}, {Poison, Poison}, {Poison, Ground},
+                {Poison, Rock}, {Ground, Grass}, {Rock, Ground},
+                {Flying, Rock}: type_factor = 3'd1;
+                default: type_factor = 3'd2;  // Includes an empty second type.
+            endcase
+        end
+    endfunction
+
+    // A signed stage lasts until that side sends out another Pokemon.
+    function signed [3:0] change_stage;
+        input signed [3:0] stage, change;
+        reg signed [4:0] sum;
+        begin
+            sum = stage + change;
+            if (sum > 5'sd6)       change_stage = 4'sd6;
+            else if (sum < -5'sd6) change_stage = -4'sd6;
+            else                   change_stage = sum[3:0];
+        end
+    endfunction
+
+    // Stage s scales the normal stat by (2+s)/2 or, for drops, 2/(2-s).
+    // Constant divisors keep the lookup small for the fixed roster.
+    function [8:0] staged_stat;
+        input [8:0] normal_stat;
+        input signed [3:0] stage;
+        reg [11:0] value;
+        begin
+            case (stage)
+                -4'sd6: value = normal_stat / 4;
+                -4'sd5: value = normal_stat * 2 / 7;
+                -4'sd4: value = normal_stat / 3;
+                -4'sd3: value = normal_stat * 2 / 5;
+                -4'sd2: value = normal_stat / 2;
+                -4'sd1: value = normal_stat * 2 / 3;
+                 4'sd1: value = normal_stat * 3 / 2;
+                 4'sd2: value = normal_stat * 2;
+                 4'sd3: value = normal_stat * 5 / 2;
+                 4'sd4: value = normal_stat * 3;
+                 4'sd5: value = normal_stat * 7 / 2;
+                 4'sd6: value = normal_stat * 4;
+                default: value = normal_stat;
+            endcase
+            staged_stat = (value == 0) ? 9'd1 : value[8:0];
+        end
+    endfunction
+
+    reg signed [3:0] player_stage [0:4];
+    reg signed [3:0] bot_stage [0:4];
+    reg [8:0] player_hp [0:2];
+    reg [8:0] bot_hp [0:2];
+    reg [1:0] player_active, bot_active, move_choice, team_choice;
+    reg lead_chosen, bot_moved;
+    reg [4:0] active_move;
+    wire [2:0] player_species = team_member(1'b1, player_active);
+    wire [2:0] bot_species    = team_member(1'b0, bot_active);
+    wire [8:0] player_current_hp = player_hp[player_active];
+    wire [8:0] bot_current_hp    = bot_hp[bot_active];
+    wire [8:0] player_atk, player_def, player_sp_atk, player_sp_def, player_speed;
+    wire [8:0] bot_atk, bot_def, bot_sp_atk, bot_sp_def, bot_speed;
+    wire [3:0] player_type1, player_type2, bot_type1, bot_type2;
+
+    assign {player_atk, player_def, player_sp_atk, player_sp_def, player_speed,
+            player_type1, player_type2} = stats(player_species);
+    assign {bot_atk, bot_def, bot_sp_atk, bot_sp_def, bot_speed,
+            bot_type1, bot_type2} = stats(bot_species);
+
+    wire [8:0] player_battle_speed = staged_stat(player_speed, player_stage[Speed_Stat]);
+    wire [8:0] bot_battle_speed    = staged_stat(bot_speed, bot_stage[Speed_Stat]);
+    assign player_first = (player_battle_speed >= bot_battle_speed);
+    assign valid_switch = (player_hp[team_choice] != 0) && (!lead_chosen || team_choice != player_active);
+    assign voluntary_switch = lead_chosen && (player_current_hp != 0);
+    assign turn_done = player_moved && bot_moved;
+    assign fainted = player_attacking ? (bot_current_hp == 0) : (player_current_hp == 0);
+    wire player_alive = (player_hp[0] != 0 || player_hp[1] != 0 || player_hp[2] != 0);
+    wire bot_alive    = (bot_hp[0] != 0 || bot_hp[1] != 0 || bot_hp[2] != 0);
+    assign pokemon_left = player_attacking ? bot_alive : player_alive;
+
+    wire [3:0] move_type;
+    wire [7:0] power;
+    wire special;
+    assign {move_type, special, power} = move_data(active_move);
+    wire [2:0] offense_stat = special ? Sp_Attack_Stat : Attack_Stat;
+    wire [2:0] defense_stat = special ? Sp_Defense_Stat : Defense_Stat;
+    wire [8:0] normal_offense = player_attacking ? (special ? player_sp_atk : player_atk)
+                                                 : (special ? bot_sp_atk : bot_atk);
+    wire [8:0] normal_defense = player_attacking ? (special ? bot_sp_def : bot_def)
+                                                 : (special ? player_sp_def : player_def);
+    wire [8:0] offense = staged_stat(normal_offense, player_attacking ? player_stage[offense_stat]
+                                                                      : bot_stage[offense_stat]);
+    wire [8:0] defense = staged_stat(normal_defense, player_attacking ? bot_stage[defense_stat]
+                                                                      : player_stage[defense_stat]);
+    wire [3:0] target_type1 = player_attacking ? bot_type1 : player_type1;
+    wire [3:0] target_type2 = player_attacking ? bot_type2 : player_type2;
+    wire same_type = player_attacking ? (move_type == player_type1 || move_type == player_type2)
+                                      : (move_type == bot_type1 || move_type == bot_type2);
+    wire [4:0] effectiveness = type_factor(move_type, target_type1) * type_factor(move_type, target_type2);
+    wire [31:0] damage;
+    wire [8:0] target_hp = player_attacking ? bot_current_hp : player_current_hp;
+    wire [8:0] hp_after_hit = (damage >= target_hp) ? 9'd0 : target_hp - damage;
+
+    damage_calculator Calc (
+        .clk(clk), .reset(reset), .start(start_calc), .power(power),
+        .offense(offense), .defense(defense), .same_type(same_type),
+        .effectiveness(effectiveness), .damage(damage), .done(calc_done)
+    );
+
+    // Swords Dance affects the user. Each lowering move affects the opponent.
+    reg [2:0] effect_stat;
+    reg signed [3:0] stage_change;
+    always @* begin
+        effect_stat  = Attack_Stat;
+        stage_change = 4'sd0;
+        case (active_move)
+            Growl:        stage_change = -4'sd1;
+            Swords_Dance: stage_change =  4'sd2;
+            Tail_Whip:  begin effect_stat = Defense_Stat;    stage_change = -4'sd1; end
+            Confide:    begin effect_stat = Sp_Attack_Stat;  stage_change = -4'sd1; end
+            Fake_Tears: begin effect_stat = Sp_Defense_Stat; stage_change = -4'sd2; end
+            Scary_Face: begin effect_stat = Speed_Stat;      stage_change = -4'sd2; end
+        endcase
+    end
+
+    wire effect_on_player = (active_move == Swords_Dance) ? player_attacking : !player_attacking;
+    wire apply_stage = apply_changes && (stage_change != 0);
+    integer i;
+    always @(posedge clk) begin
+        if (reset || start_battle || send_pokemon) begin
+            for (i = 0; i < 5; i = i + 1)
+                player_stage[i] <= 4'sd0;
+        end else if (apply_stage && effect_on_player)
+            player_stage[effect_stat] <= change_stage(player_stage[effect_stat], stage_change);
+
+        if (reset || start_battle || replace_bot) begin
+            for (i = 0; i < 5; i = i + 1)
+                bot_stage[i] <= 4'sd0;
+        end else if (apply_stage && !effect_on_player)
+            bot_stage[effect_stat] <= change_stage(bot_stage[effect_stat], stage_change);
+    end
+
+    // Each team slot keeps its own HP when a different Pokemon becomes active.
+    always @(posedge clk) begin
+        if (reset || start_battle) begin
+            player_hp[0] <= max_hp(team_member(1'b1, 2'd0));
+            player_hp[1] <= max_hp(team_member(1'b1, 2'd1));
+            player_hp[2] <= max_hp(team_member(1'b1, 2'd2));
+            bot_hp[0]    <= max_hp(team_member(1'b0, 2'd0));
+            bot_hp[1]    <= max_hp(team_member(1'b0, 2'd1));
+            bot_hp[2]    <= max_hp(team_member(1'b0, 2'd2));
+        end else if (apply_changes && power != 0) begin
+            if (player_attacking)
+                bot_hp[bot_active] <= hp_after_hit;
+            else
+                player_hp[player_active] <= hp_after_hit;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (reset || start_battle) begin
+            player_active    <= 2'd0;
+            bot_active       <= 2'd0;
+            move_choice      <= 2'd0;
+            team_choice      <= 2'd0;
+            lead_chosen      <= 1'b0;
+            player_moved     <= 1'b0;
+            bot_moved        <= 1'b0;
+            player_attacking <= 1'b0;
+            active_move      <= Ember;
+        end else begin
+            if (idle) begin
+                player_moved <= 1'b0;
+                bot_moved    <= 1'b0;
+                move_choice  <= 2'd0;
+                team_choice  <= player_active;
+            end
+            if (attack_screen) begin
+                if (previous_choice)  move_choice <= move_choice - 2'd1;
+                else if (next_choice) move_choice <= move_choice + 2'd1;
+            end
+            if (switch_screen) begin
+                if (previous_choice)  team_choice <= (team_choice == 0) ? 2'd2 : team_choice - 2'd1;
+                else if (next_choice) team_choice <= (team_choice == 2) ? 2'd0 : team_choice + 2'd1;
+            end
+            if (send_pokemon) begin
+                player_active <= team_choice;
+                lead_chosen   <= 1'b1;
+                player_moved  <= voluntary_switch;
+                bot_moved     <= 1'b0;
+            end
+            if (player_move || bot_move) begin
+                player_attacking <= player_move;
+                active_move <= player_move ? move_at(player_species, move_choice) : move_at(bot_species, 2'd0);
+            end
+            if (apply_changes) begin
+                if (player_attacking) player_moved <= 1'b1;
+                else                  bot_moved    <= 1'b1;
+            end
+            if (replace_bot) begin
+                if (bot_hp[0] != 0)      bot_active <= 2'd0;
+                else if (bot_hp[1] != 0) bot_active <= 2'd1;
+                else                     bot_active <= 2'd2;
+            end
+        end
+    end
+endmodule
+
+module damage_calculator (
+    input  wire clk, reset, start,
+    input  wire [7:0] power,
+    input  wire [8:0] offense, defense,
+    input  wire same_type,
+    input  wire [4:0] effectiveness,  // 4 = neutral, 8 = double, 16 = quadruple
+    output reg [31:0] damage,
+    output reg done
+);
+    reg busy, stab;
+    reg [4:0] factor;
+    reg [21:0] remainder;
+    reg [14:0] divisor;
+    reg [15:0] base_damage;
+    wire [31:0] boosted = stab ? base_damage + (base_damage >> 1) : base_damage;
+    wire [31:0] scaled  = (boosted * factor) >> 2;
+
+    // Level 50: base = 2 + floor(22 * power * offense / (50 * defense)).
+    // Count one quotient unit per clock. No combinational divider is needed.
+    always @(posedge clk) begin
+        if (reset) begin
+            busy        <= 1'b0;
+            done        <= 1'b0;
+            damage      <= 32'd0;
+            remainder   <= 22'd0;
+            divisor     <= 15'd0;
+            base_damage <= 16'd0;
+            stab        <= 1'b0;
+            factor      <= 5'd0;
+        end else begin
+            done <= 1'b0;
+            if (start && !busy) begin
+                factor <= effectiveness;
+                if (power == 0 || defense == 0 || effectiveness == 0) begin
+                    damage <= 32'd0;
+                    done   <= 1'b1;
+                end else begin
+                    remainder   <= 22'd22 * power * offense;
+                    divisor     <= 15'd50 * defense;
+                    base_damage <= 16'd2;
+                    stab        <= same_type;
+                    busy        <= 1'b1;
+                end
+            end else if (busy) begin
+                if (remainder >= divisor) begin
+                    remainder   <= remainder - divisor;
+                    base_damage <= base_damage + 16'd1;
+                end else begin
+                    damage <= (scaled == 0) ? 32'd1 : scaled;
+                    done   <= 1'b1;
+                    busy   <= 1'b0;
+                end
+            end
+        end
+    end
+endmodule
+
+module PS2_Keyboard (clk, KEY, PS2_CLK, PS2_DAT, parser_data);
+    input wire clk;
+    input wire [0:0] KEY;
+    inout wire PS2_CLK, PS2_DAT;
+    output wire [7:0] parser_data;
+
+    wire Resetn, negedge_ps2_clk;
+    reg [32:0] Serial;              // each PS/2 data packet has 11 bits:
+                                    // STOP (1) PARITY d7 d6 d5 d4 d3 d2 d1 d0 START (0)
+    reg prev_ps2_clk;               // ps2_clk value in the previous clock cycle
+
+    assign Resetn = KEY[0];
+
+    always @(posedge clk)
+        prev_ps2_clk <= PS2_CLK;
+
+    // check when ps2_clk has changed from 1 to 0
+    assign negedge_ps2_clk = (prev_ps2_clk & !PS2_CLK);
+
+    always @(posedge clk) begin    // specify a 33-bit shift register
+        if (Resetn == 0)
+            Serial <= 33'b0;
+        else if (negedge_ps2_clk) begin
+            Serial[31:0] <= Serial[32:1];
+            Serial[32] <= PS2_DAT;
+        end
+    end
+
+    // A scan code following F0 releases the key.
+    assign parser_data = (Serial[19:12] == 8'hF0) ? 8'h00 : Serial[30:23];
+endmodule
+
+module keyparser (clk, reset, data, key);
+	input wire clk, reset;
+	input wire [7:0] data;
+	output reg [5:0] key;
+	
+	localparam w_key 		= 8'h1D;
+	localparam a_key 		= 8'h1C;
+	localparam s_key 		= 8'h1B;
+	localparam d_key 		= 8'h23;
+	localparam space_key = 8'h29;
+	localparam esc_key 	= 8'h76;
+
+	always @(data or reset) begin
+		if (reset)
+			key = 6'b000000;
+		else begin
+			case (data)
+				w_key: 		key = 6'b000001;
+				a_key: 		key = 6'b000010;
+				s_key: 		key = 6'b000100;
+				d_key: 		key = 6'b001000;
+				space_key: 	key = 6'b010000;
+				esc_key: 	key = 6'b100000;
+				default:		key = 6'b000000;
+			endcase
+		end
+	end
+endmodule
+
+module hex7seg (
+    input  wire [5:0] key,
+    output wire [6:0] display0, display1, display2, display3, display4, display5
+);
+    // Active-low segments. Each display lights while its key is held.
+    assign display0 = {7{~key[0]}};
+    assign display1 = {7{~key[1]}};
+    assign display2 = {7{~key[2]}};
+    assign display3 = {7{~key[3]}};
+    assign display4 = {7{~key[4]}};
+    assign display5 = {7{~key[5]}};
+endmodule
+
+
+module VGA_board(CLOCK_50, SW, KEY, LEDR, VGA_R, VGA_G, VGA_B,
+                VGA_HS, VGA_VS, VGA_BLANK_N, VGA_SYNC_N, VGA_CLK);
+
+    // specify the number of bits needed for an X (column) pixel coordinate on the VGA display
+    parameter nX = 9;
+    // specify the number of bits needed for a Y (row) pixel coordinate on the VGA display
+    parameter nY = 8;
+
+    localparam sprite_w = 9'd64;
+    localparam sprite_h = 8'd64;
+    localparam x_start  = 9'd50;
+    localparam y_start  = 8'd176;
+    localparam addr_w   = 12;
+	 
+	input wire CLOCK_50;
+    input wire [3:0] KEY;
+    input wire [9:0] SW;
+    output wire [9:0] LEDR;
+    output wire [7:0] VGA_R;
+    output wire [7:0] VGA_G;
+    output wire [7:0] VGA_B;
+    output wire VGA_HS;
+    output wire VGA_VS;
+    output wire VGA_BLANK_N;
+    output wire VGA_SYNC_N;
+    output wire VGA_CLK;
+   
+
+    reg [8:0] x_counter;
+    reg [7:0] y_counter;
+	 reg restoring_bg;
+    reg draw;
+    reg prev;
+	 
+	   reg [8:0] x_q;
+    reg [7:0] y_q;
+	 reg restoring_bg_q;
+    reg draw_q;
+	 reg inside_sprite_q;
+
+
+    wire sw_changed = (SW[0] != prev);
+
+    // 10-bit outputs from ROMs: [9] = transparency bit, [8:0] = RGB color
+    wire [9:0] rom_data1;
+    wire [9:0] rom_data2;
+
+    wire trans_screen1 = rom_data1[9];
+    wire trans_screen2 = rom_data2[9];
+    wire [8:0] rgb_screen1 = rom_data1[8:0];
+    wire [8:0] rgb_screen2 = rom_data2[8:0];
+
+    wire selected_trans = (SW[0] == 1'b0) ? trans_screen1 : trans_screen2;
+    wire [8:0] selected_color = (SW[0] == 1'b0) ? rgb_screen1 : rgb_screen2;
+	 wire [8:0] bg_rgb;
+	 wire [16:0] bg_rom_address = ({8'd0, y_counter} * 17'd320) + {8'd0,x_counter};
+ 
+	 wire inside_sprite = (x_counter >= x_start) && (x_counter < (x_start + sprite_w)) &&
+                         (y_counter >= y_start) && (y_counter < (y_start + sprite_h));
+
+
+    wire [nX-1:0] local_x = inside_sprite ? (x_counter - x_start) : 9'd0;
+    wire [nY-1:0] local_y = inside_sprite ? (y_counter - y_start) : 8'd0;
+    wire [addr_w-1:0] sprite_rom_address = (local_y * sprite_w) + local_x;
+
+    // Set to 1'b1 if '1' in bit [9] means transparent, or 1'b0 if '0' means transparent
+    wire pixel_is_opaque = inside_sprite && (selected_trans == 1'b1);
+
+    wire [8:0] color;
+    wire [nX-1:0] X;
+    wire [nY-1:0] Y;
+    wire write;
+
+    assign LEDR[9] = restoring_bg || draw;
+
+    always @(posedge CLOCK_50) begin
+        prev <= SW[0];
+
+        if (!KEY[0]) begin
+            draw <= 1'b0;
+				restoring_bg <= 1'b1;
+            x_counter <= 9'd0;
+            y_counter <= 8'd0;
+        end
+        else if (sw_changed) begin
+            draw <= 1'b0;
+				restoring_bg <= 1'b1;
+            x_counter <= 9'd0;
+            y_counter <= 8'd0;
+        end
+		  else if (restoring_bg) begin
+            if (x_counter == 9'd319) begin
+                x_counter <= 9'd0;
+                if (y_counter == 8'd239) begin
+                    draw <= 1'b1;
+						  y_counter <=8'd0;
+						  restoring_bg <= 1'b0;
+                end
+                else begin
+                    y_counter <= y_counter + 8'd1;
+                end
+            end
+            else begin
+                x_counter <= x_counter + 9'd1;
+            end
+        end
+		  
+        else if (draw) begin
+            if (x_counter == 9'd319) begin
+                x_counter <= 9'd0;
+                if (y_counter == 8'd239) begin
+                    draw <= 1'b0;
+						  y_counter <= 8'd0;
+                end
+                else begin
+                    y_counter <= y_counter + 8'd1;
+                end
+            end
+            else begin
+                x_counter <= x_counter + 9'd1;
+            end
+        end
+		  x_q <= x_counter;
+		  y_q <= y_counter;
+		  restoring_bg_q <= restoring_bg;
+		  draw_q <= draw;
+		  inside_sprite_q = inside_sprite;
+    end
+
+    assign color = restoring_bg_q ? bg_rgb : selected_color;
+    assign X = x_q;
+    assign Y = y_q;
+    // Only write when actively drawing and not on a transparent sprite pixel
+    assign write = restoring_bg_q || draw_q && (pixel_is_opaque && inside_sprite_q);
+		
+		
+	background_ROM rom_bg (
+			.address(bg_rom_address),
+			.clock(CLOCK_50),
+			.q(bg_rgb)
+	 );
+    // Instantiate ROM for Screen 1
+    charmander_ROM rom_screen1 (
+        .address(sprite_rom_address),
+        .clock(CLOCK_50),
+        .q(rom_data1)
+    );
+
+    // Instantiate ROM for Screen 2
+    bulbasaur_ROM rom_screen2 (
+        .address(sprite_rom_address),
+        .clock(CLOCK_50),
+        .q(rom_data2)
+    );
+
+    // Instantiate the VGA adapter
+    vga_adapter VGA (
+        .resetn(KEY[0]),
+        .clock(CLOCK_50),
+        .color(color),
+        .x(X),
+        .y(Y),
+        .write(write),
+        .VGA_R(VGA_R),
+        .VGA_G(VGA_G),
+        .VGA_B(VGA_B),
+        .VGA_HS(VGA_HS),
+        .VGA_VS(VGA_VS),
+        .VGA_BLANK_N(VGA_BLANK_N),
+        .VGA_SYNC_N(VGA_SYNC_N),
+        .VGA_CLK(VGA_CLK)
+    );
+    defparam VGA.BACKGROUND_IMAGE = "./MIF/background.mif";
+
+endmodule
+
